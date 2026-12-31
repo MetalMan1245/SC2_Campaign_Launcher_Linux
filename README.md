@@ -301,3 +301,7 @@ is also available.
 
 The launcher is licensed under GPL-3.0; see LICENSE. StarCraft II belongs to
 Blizzard Entertainment. Campaign assets belong to their respective owners.
+
+## Dev Notes
+Install, Update, Cancel, and Play buttons no longer change color like they should.
+Install script needs to handle mpyq dependency as any other
