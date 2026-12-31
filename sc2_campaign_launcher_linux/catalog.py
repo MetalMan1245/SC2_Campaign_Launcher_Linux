@@ -4,6 +4,7 @@ import hashlib
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from urllib.parse import quote, urlsplit
@@ -15,6 +16,33 @@ REPOSITORY = 'R-P-S/SC2Campaigns'
 BASE_URL = f'https://raw.githubusercontent.com/{REPOSITORY}/main'
 MAPS_JSON_URL = f'{BASE_URL}/maps.json'
 AUTHOR_OVERRIDE = {'uedfl': 'Oracle', 'ued-fl': 'Oracle'}
+
+
+def timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if len(value) == 10:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp() if parsed.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def sort_campaigns(campaigns, order='name'):
+    def key(c):
+        name = c['name'].casefold()
+        if order == 'author':
+            return (c.get('author', '').casefold(), name)
+        if order == 'updated':
+            date = timestamp(c.get('updated_at'))
+            return (date is None, -(date or 0), name)
+        if order == 'maps':
+            count = c.get('map_count', len(c.get('maps', [])))
+            return (count is None, -(count or 0), name)
+        return (name,)
+    return sorted(campaigns, key=key)
 
 
 def slugify(name: str) -> str:
@@ -65,7 +93,7 @@ def parse_campaign(entry: dict, source_base: str = '') -> dict:
     kind = entry.get('type', 'discrete')
     if kind not in ('discrete', 'custom'):
         raise ValueError(f'{title}: unsupported campaign type: {kind!r}')
-    has_launcher = entry.get('launcher', True)
+    has_launcher = entry.get('launcher', entry.get('has_launcher', True))
     if not isinstance(has_launcher, bool):
         raise ValueError(f'{title}: launcher must be a boolean.')
     if kind == 'custom':
@@ -77,12 +105,16 @@ def parse_campaign(entry: dict, source_base: str = '') -> dict:
     if (not isinstance(base, str) or urlsplit(base).scheme != 'https'
             or urlsplit(base).hostname not in ALLOWED_HOSTS):
         raise ValueError(f'{title}: unsupported source: {base!r}')
+    source = next((s['name'] for s in SOURCES if s['base'] == base), 'Community')
+    updated = entry.get('updated_at', '')
+    if updated and timestamp(updated) is None:
+        raise ValueError(f'{title}: updated_at must be an ISO 8601 date or timezone-aware timestamp.')
     return {
         'name': title.strip(), 'slug': folder, 'folder': folder,
         'version': str(entry.get('version', '1.0'))[:80], 'author': str(author)[:200],
         'asset': asset, 'maps': maps, 'mods': mods,
         'source_base': base,
-        'source': '',  # Will be assigned by Catalog.load()
+        'source': source, 'updated_at': updated,
         'game': game, 'type': kind, 'has_launcher': has_launcher, 'tags': tags.strip(),
     }
 
@@ -125,7 +157,8 @@ def raw_campaign(campaign: dict) -> dict:
         'version': campaign['version'], 'author': campaign['author'],
         'asset': campaign['asset'], 'maps': campaign['maps'] + campaign['mods'],
         'game': campaign['game'], 'type': campaign['type'],
-        'has_launcher': campaign['has_launcher'], 'tags': campaign['tags'],
+        'launcher': campaign['has_launcher'], 'tags': campaign['tags'],
+        'updated_at': campaign.get('updated_at', ''),
         'source_base': campaign.get('source_base', BASE_URL),
         'source': campaign.get('source', 'Synergy'),
     }
@@ -145,51 +178,43 @@ class Catalog:
     def load(self, cancel: Event) -> tuple[list[dict], str]:
         """Load campaigns from every source; source identity comes from SOURCES."""
         cached_path = self.cache_dir / 'catalog.json'
-        campaigns: list[dict] = []
-        notices: list[str] = []
-
+        try:
+            cached = read_json(cached_path, [])
+            if not isinstance(cached, list):
+                cached = []
+        except (OSError, ValueError):
+            cached = []
+        combined, notices = [], []
+        offline = False
         for source in SOURCES:
             try:
                 data = self.client.json(source['maps'], cancel)
                 result, errors = parse_catalog(data, source['base'])
-                # Assign source identity from the SOURCES entry used
-                for campaign in result:
-                    campaign['source'] = source['name']
-                check_cancel(cancel)
-                campaigns.extend(result)
-                if errors:
-                    notices.append(f"{source['name']}: {'; '.join(errors[:3])}")
+                notices.extend(f"{source['name']}: {error}" for error in errors[:3])
             except Cancelled:
                 raise
             except (OSError, ValueError) as error:
-                notices.append(f'{source["name"]}: {error}')
-
+                offline = True
+                notices.append(f"{source['name']}: offline catalog. {error}")
+                entries = [c for c in cached if isinstance(c, dict)
+                           and c.get('source_base', BASE_URL) == source['base']]
+                try:
+                    result, _ = parse_catalog(entries, source['base'])
+                except (ValueError, TypeError):
+                    result = []
+            combined.extend(raw_campaign(c) for c in result)
         check_cancel(cancel)
-
-        # Fallback to cached catalog
-        if not campaigns:
+        if combined:
+            # Validate shared destinations across all providers as well as within each.
+            campaigns, errors = parse_catalog(combined)
+            notices.extend(errors[:5])
             try:
-                campaigns, _ = parse_catalog(read_json(cached_path))
-                for campaign in campaigns:
-                    campaign.setdefault('source', 'Synergy')
-            except (OSError, ValueError, TypeError):
-                pass
-
-        notice = '; '.join(notices) if notices else ''
-
-        # Dedupe by slug across sources (first source wins)
-        unique: dict[str, dict] = {}
-        for campaign in campaigns:
-            unique.setdefault(campaign['slug'].casefold(), campaign)
-        campaigns = list(unique.values())
-
-        # Update cache
-        try:
-            atomic_json(cached_path, [raw_campaign(c) for c in campaigns])
-        except OSError as error:
-            notice = f'{notice}\nCache update failed: {error}'
-
-        return campaigns, notice
+                atomic_json(cached_path, [raw_campaign(c) for c in campaigns])
+            except OSError as error:
+                notices.append(f'Could not cache the catalog: {error}')
+        else:
+            campaigns = []
+        return CatalogResult(campaigns, '; '.join(notices), offline)
 
     def details(self, campaign: dict, cancel: Event) -> dict:
         title = quote(campaign['name'], safe='')
