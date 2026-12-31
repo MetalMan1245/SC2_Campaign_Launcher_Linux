@@ -175,7 +175,8 @@ class Catalog:
         self.cache_dir = cache_dir
         self.client = client or HttpClient()
 
-    def load(self, cancel: Event) -> CatalogResult:
+    def load(self, cancel: Event) -> tuple[list[dict], str]:
+        """Load campaigns from every source; source identity comes from SOURCES."""
         cached_path = self.cache_dir / 'catalog.json'
         try:
             cached = read_json(cached_path, [])

@@ -718,8 +718,8 @@ class MainWindow(QMainWindow):
             self._set_notice('Checking campaign files...' if force else 'Loading campaigns...')
 
         def load(cancel, notify):
-            result = self.catalog.load(cancel)
-            available = result.campaigns or previous
+            campaigns, notice = self.catalog.load(cancel)
+            available = campaigns or previous
             merged = {c['slug']: c for c in library.recorded_campaigns()}
             merged.update((c['slug'], c) for c in available)
             verified = library.statuses(list(merged.values()), cancel, force)
@@ -745,7 +745,6 @@ class MainWindow(QMainWindow):
             self.load_campaigns(force)
 
     def _render(self, campaigns, generation):
-        self.campaigns = campaigns
         keep = {c['slug'] for c in campaigns}
         for slug in list(self.cards):
             if slug not in keep and slug != self.mutation_slug and slug not in self.launcher.processes:
